@@ -236,8 +236,8 @@ def gqa_c1(
                     for row in tl.range(VM_):
                         # D=128 -> exactly one 128-column pack per row
                         for col in tl.static_range(DD // 128):
-                            bf_lo = tla.simd.vtruncf(tla.simd.vlds(pv_out[row, col * 128]), DT)
-                            bf_hi = tla.simd.vtruncf(tla.simd.vlds(pv_out[row, col * 128 + 64]), DT)
+                            bf_lo = tla.simd.vcvt(tla.simd.vlds(pv_out[row, col * 128]), DT, round=tla.simd.ROUND.A)
+                            bf_hi = tla.simd.vcvt(tla.simd.vlds(pv_out[row, col * 128 + 64]), DT, round=tla.simd.ROUND.A)
                             pk, unused = tla.simd.vdintlv(bf_lo, bf_hi)
                             tla.simd.vsts(outb[row, col * 128], pk, dist='NORM_B16')
                 tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 5)
@@ -268,9 +268,9 @@ def gqa_c1(
                 sub = tla.sub_block_id()
                 tla.sync.block_wait_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.S, FLAG_SCORE)
                 with tla.scope.simd():
-                    scale = tla.simd.vsplat(SCALE_, tl.float32)
-                    one = tla.simd.vsplat(1.0, tl.float32)
-                    neg = tla.simd.vfull(float("-inf"), tl.float32, 64)
+                    scale = tla.simd.vdup(SCALE_, tl.float32)
+                    one = tla.simd.vdup(1.0, tl.float32)
+                    neg = tla.simd.vdup(float("-inf"), tl.float32)
                     lane = tla.simd.vci(0)
                     for row in tl.range(VM_):
                         # S_kv = 128 -> TWO 64-lane quarters (c6 needed four)
@@ -290,13 +290,13 @@ def gqa_c1(
                         # no max subtraction: fp32 throughout, P <= 1 before the DT cast
                         p0 = tla.simd.vexp(x0)
                         p1 = tla.simd.vexp(x1)
-                        total = tla.simd.vbroadcast(
-                            tla.simd.vreduce_sum(tla.simd.vadd(p0, p1)))
+                        total = tla.simd.vdupv(
+                            tla.simd.vcadd(tla.simd.vadd(p0, p1)))
                         inv = tla.simd.vdiv(one, total)
                         p0 = tla.simd.vmul(p0, inv)
                         p1 = tla.simd.vmul(p1, inv)
-                        pk01, unused0 = tla.simd.vdintlv(tla.simd.vtruncf(p0, DT),
-                                                         tla.simd.vtruncf(p1, DT))
+                        pk01, unused0 = tla.simd.vdintlv(tla.simd.vcvt(p0, DT, round=tla.simd.ROUND.A),
+                                                         tla.simd.vcvt(p1, DT, round=tla.simd.ROUND.A))
                         tla.simd.vsstb(pk01, prob[0, row * 16], PSTRIDE)  # kv 0..127
                 tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 4)
                 tla.sync.wait_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 4)
@@ -317,8 +317,8 @@ def gqa_c1(
         with tla.scope.simd():
             for row in tl.range(VM_):
                 for col in tl.static_range(DD // 128):
-                    bf_lo = tla.simd.vtruncf(tla.simd.vlds(pv_last[row, col * 128]), DT)
-                    bf_hi = tla.simd.vtruncf(tla.simd.vlds(pv_last[row, col * 128 + 64]), DT)
+                    bf_lo = tla.simd.vcvt(tla.simd.vlds(pv_last[row, col * 128]), DT, round=tla.simd.ROUND.A)
+                    bf_hi = tla.simd.vcvt(tla.simd.vlds(pv_last[row, col * 128 + 64]), DT, round=tla.simd.ROUND.A)
                     pk, unused = tla.simd.vdintlv(bf_lo, bf_hi)
                     tla.simd.vsts(outb[row, col * 128], pk, dist='NORM_B16')
         tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 5)
@@ -714,7 +714,10 @@ if __name__ == "__main__":
 _TLA_OK = True
 try:
     from triton.language.extra import tla as _tla_chk  # noqa: F401
-    _tla_has_mmad = hasattr(_tla_chk.cube, "mmad")
+    # Handwritten intra-core tla.sync flags deadlock on builds that auto-disable
+    # the compiler's own intra-core injection; see cann_bench/_tla_env.py.
+    from ._tla_env import HANDWRITTEN_INTRA_SYNC_OK
+    _tla_has_mmad = hasattr(_tla_chk.cube, "mmad") and HANDWRITTEN_INTRA_SYNC_OK
 except Exception:
     _tla_has_mmad = False
 

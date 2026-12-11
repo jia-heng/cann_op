@@ -35,13 +35,14 @@ import triton.language as tl
 
 
 @triton.jit
-def _gqa_kernel(
+def _gqa_task(
+    task,
     q_ptr, k_ptr, v_ptr, o_ptr,
     sm_scale,
     QSB: tl.constexpr, QSS: tl.constexpr, QSH: tl.constexpr,
     KSB: tl.constexpr, KSS: tl.constexpr, KSH: tl.constexpr,
     S_C: tl.constexpr, SKV_C: tl.constexpr, NKV_C: tl.constexpr,
-    MB_C: tl.constexpr, CH_C: tl.constexpr, TT_C: tl.constexpr, NC_C: tl.constexpr,
+    MB_C: tl.constexpr, CH_C: tl.constexpr,
     GCH_C: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     BLOCK_S: tl.constexpr, BLOCK_G: tl.constexpr,
@@ -50,48 +51,82 @@ def _gqa_kernel(
     SINGLE_KV: tl.constexpr, M_PER: tl.constexpr,
     EVEN_S: tl.constexpr, EVEN_G: tl.constexpr,
 ):
+    """One logical task: one (b, kh, head-chunk, m-chunk) tuple of the decomposition."""
     NEG: tl.constexpr = -3.0e38
-    pid = tl.program_id(0)
     offs_s = tl.arange(0, BLOCK_S)
     offs_g = tl.arange(0, BLOCK_G)
     offs_d = tl.arange(0, HEAD_DIM)
     offs_n = tl.arange(0, BLOCK_N)
     offs_m = tl.arange(0, BLOCK_M)
 
-    for task in range(pid, TT_C, NC_C):
-        if GCH_C == 1:
-            # 常规路径（G 是 2 的幂）：保持原来的两级分解，零额外整数运算
-            b = task // (NKV_C * CH_C)
-            rem = task - b * (NKV_C * CH_C)
-            kh = rem // CH_C
-            chunk = rem - kh * CH_C
-            gc = 0
+    if GCH_C == 1:
+        # 常规路径（G 是 2 的幂）：保持原来的两级分解，零额外整数运算
+        b = task // (NKV_C * CH_C)
+        rem = task - b * (NKV_C * CH_C)
+        kh = rem // CH_C
+        chunk = rem - kh * CH_C
+        gc = 0
+    else:
+        # G 不是 2 的幂（如 G=12）：多一层 head-chunk 维，BLOCK_G 取 G 的 2 幂因子
+        b = task // (NKV_C * GCH_C * CH_C)
+        rem = task - b * (NKV_C * GCH_C * CH_C)
+        khg = rem // CH_C
+        chunk = rem - khg * CH_C
+        kh = khg // GCH_C
+        gc = khg - kh * GCH_C
+
+    k_base = k_ptr + b * KSB + kh * KSH
+    v_base = v_ptr + b * KSB + kh * KSH
+
+    if SINGLE_KV:
+        n_idx = offs_n
+        k_off = n_idx[:, None] * KSS + offs_d[None, :]
+        if EVEN_KV:
+            k_tile = tl.load(k_base + k_off)
+            v_tile = tl.load(v_base + k_off)
         else:
-            # G 不是 2 的幂（如 G=12）：多一层 head-chunk 维，BLOCK_G 取 G 的 2 幂因子
-            b = task // (NKV_C * GCH_C * CH_C)
-            rem = task - b * (NKV_C * GCH_C * CH_C)
-            khg = rem // CH_C
-            chunk = rem - khg * CH_C
-            kh = khg // GCH_C
-            gc = khg - kh * GCH_C
-
-        k_base = k_ptr + b * KSB + kh * KSH
-        v_base = v_ptr + b * KSB + kh * KSH
-
-        if SINGLE_KV:
-            n_idx = offs_n
-            k_off = n_idx[:, None] * KSS + offs_d[None, :]
-            if EVEN_KV:
-                k_tile = tl.load(k_base + k_off)
-                v_tile = tl.load(v_base + k_off)
+            kv_valid = n_idx < SKV_C
+            k_tile = tl.load(k_base + k_off, mask=kv_valid[:, None], other=0.0)
+            v_tile = tl.load(v_base + k_off, mask=kv_valid[:, None], other=0.0)
+        kt = tl.trans(k_tile)
+        if M_PER == 1:
+            # M_PER == 1（绝大多数用例）：不开内层循环，避免动态循环的固定开销
+            mb = chunk
+            s0 = mb * BLOCK_S
+            s_idx = s0 + offs_s
+            if EVEN_S and EVEN_G:
+                q_off = (b * QSB + s_idx[:, None, None] * QSS
+                         + (kh * GROUP + gc * BLOCK_G + offs_g)[None, :, None] * QSH
+                         + offs_d[None, None, :])
+                q3 = tl.load(q_ptr + q_off)
             else:
-                kv_valid = n_idx < SKV_C
-                k_tile = tl.load(k_base + k_off, mask=kv_valid[:, None], other=0.0)
-                v_tile = tl.load(v_base + k_off, mask=kv_valid[:, None], other=0.0)
-            kt = tl.trans(k_tile)
-            if M_PER == 1:
-                # M_PER == 1（绝大多数用例）：不开内层循环，避免动态循环的固定开销
-                mb = chunk
+                row_ok = (s_idx < S_C)[:, None, None] & (offs_g < GROUP)[None, :, None]
+                q_off = (b * QSB + s_idx[:, None, None] * QSS
+                         + (kh * GROUP + gc * BLOCK_G + offs_g)[None, :, None] * QSH
+                         + offs_d[None, None, :])
+                q3 = tl.load(q_ptr + q_off, mask=row_ok, other=0.0)
+            q_tile = tl.reshape(q3, (BLOCK_M, HEAD_DIM))
+            s_ij = tl.dot(q_tile, kt) * sm_scale
+            if IS_CAUSAL:
+                jmax_m = s0 + (SKV_C - S_C) + (offs_m // BLOCK_G)
+                s_ij = tl.where(n_idx[None, :] <= jmax_m[:, None], s_ij, NEG)
+            elif not EVEN_KV:
+                s_ij = tl.where((n_idx < SKV_C)[None, :], s_ij, NEG)
+            # 归一化前置：p/l 后再 cast（<=1，fp16 安全），省掉出口的 acc*l_inv
+            p = tl.exp(s_ij)
+            l_i = tl.sum(p, 1)
+            pn = p * (1.0 / tl.where(l_i > 0, l_i, 1.0))[:, None]
+            acc = tl.dot(pn.to(q_tile.dtype), v_tile)
+            o3 = tl.reshape(acc.to(o_ptr.dtype.element_ty),
+                            (BLOCK_S, BLOCK_G, HEAD_DIM))
+            if EVEN_S and EVEN_G:
+                tl.store(o_ptr + q_off, o3)
+            else:
+                tl.store(o_ptr + q_off, o3, mask=row_ok)
+        else:
+            # 大 S_kv 用例：K/V 只加载一次，被 M_PER 个 m-block 复用
+            for i in range(0, tl.minimum(M_PER, MB_C - chunk * M_PER)):
+                mb = chunk * M_PER + i
                 s0 = mb * BLOCK_S
                 s_idx = s0 + offs_s
                 if EVEN_S and EVEN_G:
@@ -123,101 +158,123 @@ def _gqa_kernel(
                     tl.store(o_ptr + q_off, o3)
                 else:
                     tl.store(o_ptr + q_off, o3, mask=row_ok)
-            else:
-                # 大 S_kv 用例：K/V 只加载一次，被 M_PER 个 m-block 复用
-                for i in range(0, tl.minimum(M_PER, MB_C - chunk * M_PER)):
-                    mb = chunk * M_PER + i
-                    s0 = mb * BLOCK_S
-                    s_idx = s0 + offs_s
-                    if EVEN_S and EVEN_G:
-                        q_off = (b * QSB + s_idx[:, None, None] * QSS
-                                 + (kh * GROUP + gc * BLOCK_G + offs_g)[None, :, None] * QSH
-                                 + offs_d[None, None, :])
-                        q3 = tl.load(q_ptr + q_off)
-                    else:
-                        row_ok = (s_idx < S_C)[:, None, None] & (offs_g < GROUP)[None, :, None]
-                        q_off = (b * QSB + s_idx[:, None, None] * QSS
-                                 + (kh * GROUP + gc * BLOCK_G + offs_g)[None, :, None] * QSH
-                                 + offs_d[None, None, :])
-                        q3 = tl.load(q_ptr + q_off, mask=row_ok, other=0.0)
-                    q_tile = tl.reshape(q3, (BLOCK_M, HEAD_DIM))
-                    s_ij = tl.dot(q_tile, kt) * sm_scale
-                    if IS_CAUSAL:
-                        jmax_m = s0 + (SKV_C - S_C) + (offs_m // BLOCK_G)
-                        s_ij = tl.where(n_idx[None, :] <= jmax_m[:, None], s_ij, NEG)
-                    elif not EVEN_KV:
-                        s_ij = tl.where((n_idx < SKV_C)[None, :], s_ij, NEG)
-                    # 归一化前置：p/l 后再 cast（<=1，fp16 安全），省掉出口的 acc*l_inv
-                    p = tl.exp(s_ij)
-                    l_i = tl.sum(p, 1)
-                    pn = p * (1.0 / tl.where(l_i > 0, l_i, 1.0))[:, None]
-                    acc = tl.dot(pn.to(q_tile.dtype), v_tile)
-                    o3 = tl.reshape(acc.to(o_ptr.dtype.element_ty),
-                                    (BLOCK_S, BLOCK_G, HEAD_DIM))
-                    if EVEN_S and EVEN_G:
-                        tl.store(o_ptr + q_off, o3)
-                    else:
-                        tl.store(o_ptr + q_off, o3, mask=row_ok)
+    else:
+        mb = chunk  # 循环路径 M_PER == 1：chunk 即 m-block 下标
+        s0 = mb * BLOCK_S
+        s_idx = s0 + offs_s
+        if EVEN_S and EVEN_G:
+            q_off = (b * QSB + s_idx[:, None, None] * QSS
+                     + (kh * GROUP + gc * BLOCK_G + offs_g)[None, :, None] * QSH
+                     + offs_d[None, None, :])
+            q3 = tl.load(q_ptr + q_off)
         else:
-            mb = chunk  # 循环路径 M_PER == 1：chunk 即 m-block 下标
-            s0 = mb * BLOCK_S
-            s_idx = s0 + offs_s
-            if EVEN_S and EVEN_G:
-                q_off = (b * QSB + s_idx[:, None, None] * QSS
-                         + (kh * GROUP + gc * BLOCK_G + offs_g)[None, :, None] * QSH
-                         + offs_d[None, None, :])
-                q3 = tl.load(q_ptr + q_off)
-            else:
-                row_ok = (s_idx < S_C)[:, None, None] & (offs_g < GROUP)[None, :, None]
-                q_off = (b * QSB + s_idx[:, None, None] * QSS
-                         + (kh * GROUP + gc * BLOCK_G + offs_g)[None, :, None] * QSH
-                         + offs_d[None, None, :])
-                q3 = tl.load(q_ptr + q_off, mask=row_ok, other=0.0)
-            q_tile = tl.reshape(q3, (BLOCK_M, HEAD_DIM))
+            row_ok = (s_idx < S_C)[:, None, None] & (offs_g < GROUP)[None, :, None]
+            q_off = (b * QSB + s_idx[:, None, None] * QSS
+                     + (kh * GROUP + gc * BLOCK_G + offs_g)[None, :, None] * QSH
+                     + offs_d[None, None, :])
+            q3 = tl.load(q_ptr + q_off, mask=row_ok, other=0.0)
+        q_tile = tl.reshape(q3, (BLOCK_M, HEAD_DIM))
 
+        if IS_CAUSAL:
+            s_last = tl.minimum(s0 + BLOCK_S, S_C) - 1
+            kv_hi = tl.minimum(SKV_C, s_last + (SKV_C - S_C) + 1)
+            jmax_m = s0 + (SKV_C - S_C) + (offs_m // BLOCK_G)
+        else:
+            kv_hi = SKV_C
+
+        l_i = tl.zeros([BLOCK_M], tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+        m0 = tl.zeros([BLOCK_M], tl.float32)
+        for n0 in range(0, kv_hi, BLOCK_N):
+            n_idx = n0 + offs_n
+            k_off = n_idx[:, None] * KSS + offs_d[None, :]
+            if EVEN_KV:
+                k_tile = tl.load(k_base + k_off)
+                v_tile = tl.load(v_base + k_off)
+            else:
+                kv_valid = n_idx < SKV_C
+                k_tile = tl.load(k_base + k_off, mask=kv_valid[:, None], other=0.0)
+                v_tile = tl.load(v_base + k_off, mask=kv_valid[:, None], other=0.0)
+            s_ij = tl.dot(q_tile, tl.trans(k_tile)) * sm_scale
             if IS_CAUSAL:
-                s_last = tl.minimum(s0 + BLOCK_S, S_C) - 1
-                kv_hi = tl.minimum(SKV_C, s_last + (SKV_C - S_C) + 1)
-                jmax_m = s0 + (SKV_C - S_C) + (offs_m // BLOCK_G)
-            else:
-                kv_hi = SKV_C
-
-            l_i = tl.zeros([BLOCK_M], tl.float32)
-            acc = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
-            m0 = tl.zeros([BLOCK_M], tl.float32)
-            for n0 in range(0, kv_hi, BLOCK_N):
-                n_idx = n0 + offs_n
-                k_off = n_idx[:, None] * KSS + offs_d[None, :]
-                if EVEN_KV:
-                    k_tile = tl.load(k_base + k_off)
-                    v_tile = tl.load(v_base + k_off)
+                if n0 + BLOCK_N <= s0 + (SKV_C - S_C) + 1:
+                    pass
                 else:
-                    kv_valid = n_idx < SKV_C
-                    k_tile = tl.load(k_base + k_off, mask=kv_valid[:, None], other=0.0)
-                    v_tile = tl.load(v_base + k_off, mask=kv_valid[:, None], other=0.0)
-                s_ij = tl.dot(q_tile, tl.trans(k_tile)) * sm_scale
-                if IS_CAUSAL:
-                    if n0 + BLOCK_N <= s0 + (SKV_C - S_C) + 1:
-                        pass
-                    else:
-                        s_ij = tl.where(n_idx[None, :] <= jmax_m[:, None], s_ij, NEG)
-                elif not EVEN_KV:
-                    s_ij = tl.where((n_idx < SKV_C)[None, :], s_ij, NEG)
-                # 第一个 n-tile 的行 max 作为固定偏移（softmax 平移不变），
-                # 后续 tile 复用 -> 免掉每轮的跨行 max 与 acc 重缩放
-                if n0 == 0:
-                    m0 = tl.max(s_ij, 1)
-                p = tl.exp(s_ij - m0[:, None])
-                l_i = l_i + tl.sum(p, 1)
-                acc = tl.dot(p.to(q_tile.dtype), v_tile, acc)
+                    s_ij = tl.where(n_idx[None, :] <= jmax_m[:, None], s_ij, NEG)
+            elif not EVEN_KV:
+                s_ij = tl.where((n_idx < SKV_C)[None, :], s_ij, NEG)
+            # 第一个 n-tile 的行 max 作为固定偏移（softmax 平移不变），
+            # 后续 tile 复用 -> 免掉每轮的跨行 max 与 acc 重缩放
+            if n0 == 0:
+                m0 = tl.max(s_ij, 1)
+            p = tl.exp(s_ij - m0[:, None])
+            l_i = l_i + tl.sum(p, 1)
+            acc = tl.dot(p.to(q_tile.dtype), v_tile, acc)
 
-            l_inv = 1.0 / tl.where(l_i > 0, l_i, 1.0)
-            acc = acc * l_inv[:, None]
-            o3 = tl.reshape(acc.to(o_ptr.dtype.element_ty), (BLOCK_S, BLOCK_G, HEAD_DIM))
-            if EVEN_S and EVEN_G:
-                tl.store(o_ptr + q_off, o3)
-            else:
-                tl.store(o_ptr + q_off, o3, mask=row_ok)
+        l_inv = 1.0 / tl.where(l_i > 0, l_i, 1.0)
+        acc = acc * l_inv[:, None]
+        o3 = tl.reshape(acc.to(o_ptr.dtype.element_ty), (BLOCK_S, BLOCK_G, HEAD_DIM))
+        if EVEN_S and EVEN_G:
+            tl.store(o_ptr + q_off, o3)
+        else:
+            tl.store(o_ptr + q_off, o3, mask=row_ok)
+
+
+@triton.jit
+def _gqa_kernel(
+    q_ptr, k_ptr, v_ptr, o_ptr,
+    sm_scale,
+    QSB: tl.constexpr, QSS: tl.constexpr, QSH: tl.constexpr,
+    KSB: tl.constexpr, KSS: tl.constexpr, KSH: tl.constexpr,
+    S_C: tl.constexpr, SKV_C: tl.constexpr, NKV_C: tl.constexpr,
+    MB_C: tl.constexpr, CH_C: tl.constexpr, TT_C: tl.constexpr, NC_C: tl.constexpr,
+    GCH_C: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+    BLOCK_S: tl.constexpr, BLOCK_G: tl.constexpr,
+    GROUP: tl.constexpr, HEAD_DIM: tl.constexpr,
+    IS_CAUSAL: tl.constexpr, EVEN_KV: tl.constexpr,
+    SINGLE_KV: tl.constexpr, M_PER: tl.constexpr,
+    EVEN_S: tl.constexpr, EVEN_G: tl.constexpr,
+    TASK_LOOP: tl.constexpr,
+):
+    """Walk this program's logical tasks.
+
+    ``TASK_LOOP=True`` keeps the persistent form: ``grid`` is the core count and each
+    program strides through ``TT_C`` tasks.  ``TASK_LOOP=False`` runs exactly one task
+    per program and needs ``grid == TT_C``; the hardware block loop then does the
+    distribution instead.
+
+    The loop-free form exists because **fp16 miscompiles inside the residual task loop**
+    on triton-ascend ``3.6.0+dev20261202``: with fp16 operands, a ``tl.dot`` chain in the
+    body of a dynamic-trip-count ``range()`` loop returns garbage (cosine similarity
+    ~0 against an fp32 reference, varying run to run), while the identical body without
+    the enclosing loop is exact.  bf16 is unaffected either way, and the effect does not
+    depend on the trip count: ``grid == TT_C`` so the loop body runs once is already
+    wrong.  ``tl.static_range`` is not a way out -- unrolling the body blows up UB
+    allocation and fails to compile.  See ``bench_local/bisect_single.py``.
+    """
+    pid = tl.program_id(0)
+    if TASK_LOOP:
+        for task in range(pid, TT_C, NC_C):
+            _gqa_task(task, q_ptr, k_ptr, v_ptr, o_ptr, sm_scale,
+                      QSB, QSS, QSH, KSB, KSS, KSH, S_C, SKV_C, NKV_C, MB_C, CH_C,
+                      GCH_C, BLOCK_M, BLOCK_N, BLOCK_S, BLOCK_G, GROUP, HEAD_DIM,
+                      IS_CAUSAL, EVEN_KV, SINGLE_KV, M_PER, EVEN_S, EVEN_G)
+    else:
+        _gqa_task(pid, q_ptr, k_ptr, v_ptr, o_ptr, sm_scale,
+                  QSB, QSS, QSH, KSB, KSS, KSH, S_C, SKV_C, NKV_C, MB_C, CH_C,
+                  GCH_C, BLOCK_M, BLOCK_N, BLOCK_S, BLOCK_G, GROUP, HEAD_DIM,
+                  IS_CAUSAL, EVEN_KV, SINGLE_KV, M_PER, EVEN_S, EVEN_G)
+
+
+#: ``GQA_TASK_LOOP=0|1`` forces the launch form for A/B measurement; unset picks it per
+#: dtype.  Forcing ``1`` on fp16 reinstates the miscompile, so it is for experiments only.
+_TASK_LOOP_OVERRIDE = (None if os.environ.get("GQA_TASK_LOOP") is None
+                       else os.environ["GQA_TASK_LOOP"] == "1")
+
+#: ``GQA_M_PER=<n>`` pins the m-blocks-per-task grouping for A/B measurement.
+_M_PER_OVERRIDE = (None if os.environ.get("GQA_M_PER") is None
+                   else int(os.environ["GQA_M_PER"]))
 
 
 def _next_pow2(n):
@@ -303,8 +360,20 @@ class ModelNew(nn.Module):
         # K/V stay resident in L1 there (2 ND2NZ per program instead of one full K/V
         # re-read per m-block), which is what the al path cannot express at D=256.
         # Everything else, and any failure inside the TLA path, falls through to `al`.
+        # c20: the tla.pipeline rewrite first, the handwritten c1/c20 kernel only on
+        # builds that still allow partial handwritten intra-core sync (_tla_env.py).
+        if _ENABLE_C20_PIPE and _tla_c20_pipe is not None:
+            _fast = _tla_c20_pipe.try_forward(query, key, value, scale, bool(is_causal))
+            if _fast is not None:
+                return _fast
         if _tla_c1 is not None:
             _fast = _tla_c1.try_forward(query, key, value, scale, bool(is_causal))
+            if _fast is not None:
+                return _fast
+        # c6: the tla.pipeline rewrite first, the handwritten kernel only on builds
+        # that still allow partial handwritten intra-core sync (see _tla_env.py).
+        if _tla_c6_pipe is not None:
+            _fast = _tla_c6_pipe.try_forward(query, key, value, scale, bool(is_causal))
             if _fast is not None:
                 return _fast
         if _tla_c6 is not None:
@@ -315,7 +384,15 @@ class ModelNew(nn.Module):
         # is accurate (cos 1.000000) but measured 63.99 us on card 2 vs the al path's
         # 44.34, i.e. it is SLOWER -- so it stays disabled until the vector stage is
         # optimised.  Flip ENABLE_C8 to re-measure; nothing else changes.
-        # c4: gated by _ENABLE_C4; the try_forward call still runs when enabled.
+        # c4: the tla.pipeline rewrite is tried first; the handwritten kernel stays
+        # behind _ENABLE_C4 as a fallback for triton-ascend builds without
+        # tla.pipeline.  Builds from 2026-11-19 on auto-disable intra-core sync as
+        # soon as a kernel writes one flag by hand, which deadlocks the handwritten
+        # version, so there the pipeline kernel is the only working c4.
+        if _ENABLE_C4_PIPE and _tla_c4_pipe is not None:
+            _fast = _tla_c4_pipe.try_forward(query, key, value, scale, bool(is_causal))
+            if _fast is not None:
+                return _fast
         if _ENABLE_C4 and _tla_c4 is not None:
             _fast = _tla_c4.try_forward(query, key, value, scale, bool(is_causal))
             if _fast is not None:
@@ -331,35 +408,51 @@ class ModelNew(nn.Module):
             _fast = _tla_c9.try_forward(query, key, value, scale, bool(is_causal))
             if _fast is not None:
                 return _fast
+        if _ENABLE_C8_PIPE and _tla_c8_pipe is not None:
+            _fast = _tla_c8_pipe.try_forward(query, key, value, scale, bool(is_causal))
+            if _fast is not None:
+                return _fast
         if _ENABLE_C8 and _tla_c8 is not None:
             _fast = _tla_c8.try_forward(query, key, value, scale, bool(is_causal))
             if _fast is not None:
                 return _fast
 
         out = torch.empty_like(query)
-        bm, bn, bs, bg, single_kv, m_per = _pick_config(S, S_kv, G, D, bool(is_causal))
+        bm, bn, bs, bg, single_kv, _ = _pick_config(S, S_kv, G, D, bool(is_causal))
+
+        # fp16 must not run inside a dynamic task loop on triton-ascend
+        # 3.6.0+dev20261202: the tl.dot chain in the loop body miscompiles and the
+        # output is garbage (see _gqa_kernel's docstring).  One task per program and
+        # M_PER == 1 keep every loop out of the fp16 body; the hardware block loop
+        # distributes the tasks instead.  bf16 keeps the persistent form unchanged.
+        task_loop = query.dtype != torch.float16
+        if _TASK_LOOP_OVERRIDE is not None:
+            task_loop = _TASK_LOOP_OVERRIDE
 
         m_blocks = (S + bs - 1) // bs
-        # K/V tile 远大于 Q/O tile 时（S_kv >= 4*BLOCK_M），把同一个 (b,kh) 的连续
-        # m-block 收到一个 program 里，K/V 只搬一次；groups 取到刚好填满所有核。
         _gch = max(1, G // bg)
-        if single_kv and S_kv >= 4 * bm and m_blocks >= 4:
-            _groups = max(1, -(-self.num_cores // (B * N_kv * _gch)))
-            _groups = min(_groups, m_blocks)
-            m_per = -(-m_blocks // _groups)
-        elif single_kv and G > 1 and S_kv >= 2 * bm and 2 <= m_blocks <= 8:
-            # 小形状（如 c1/c20: bm=64,S_kv=128,m_blocks=8）也分组：K/V 的 DMA 描述符摊薄一半
-            # c19(m_blocks=64) 等大形状不进此分支（大 m_per 的循环开销超过 K/V 复用收益）
-            _groups = max(1, -(-self.num_cores // (B * N_kv * _gch)))
-            _groups = min(_groups, m_blocks)
-            m_per = min(4, -(-m_blocks // _groups))
+        # One m-block per task.  Collecting several m-blocks of one (b, kh) into a task
+        # so K/V is loaded once used to pay off, but on triton-ascend
+        # 3.6.0+dev20261202 it is a 10-22% **loss** on every shape that took it, and
+        # neutral on the rest, measured with the profiler on bf16 (grouped -> M_PER=1):
+        #   B2 S128 Nq32 D128 Skv128  10.44 -> 8.19 us   (causal; non-causal 9.94 -> 8.08)
+        #   B1 S128 Nq32 D128 Skv128   7.91 -> 6.61 us
+        #   B2 S256 Nq64 D128 Skv256  40.49 -> 36.78 us
+        #   B2 S256 Nq128 D128 Skv256 75.65 -> 67.31 us
+        #   B4 S256 Nq64 D128 Skv256  75.69 -> 72.24 us
+        # The finer tasks spread better over the cores than the saved K/V DMA costs.
+        # ``GQA_M_PER=<n>`` re-enables the grouping to re-measure; the kernel still has
+        # the M_PER > 1 body.  See bench_local/sweep_modes.py.
+        m_per = 1
+        if _M_PER_OVERRIDE is not None:
+            m_per = _M_PER_OVERRIDE
         if single_kv and m_per > 1:
             chunks = (m_blocks + m_per - 1) // m_per
         else:
             m_per = 1
             chunks = m_blocks
         total_tasks = B * N_kv * _gch * chunks
-        grid = (min(self.num_cores, total_tasks),)
+        grid = ((min(self.num_cores, total_tasks),) if task_loop else (total_tasks,))
 
         _gqa_kernel[grid](
             query, key, value, out,
@@ -376,6 +469,7 @@ class ModelNew(nn.Module):
             M_PER=m_per,
             EVEN_S=(S % bs == 0),
             EVEN_G=(bg == G),
+            TASK_LOOP=task_loop,
             num_warps=4, num_stages=2,
         )
         return out
@@ -398,9 +492,21 @@ try:
 except Exception:
     _tla_c1 = None
 try:
+    from . import gqa_tla_c20_pipe as _tla_c20_pipe
+except Exception:
+    _tla_c20_pipe = None
+try:
     from . import gqa_tla_c6 as _tla_c6
 except Exception:  # a wheel without tla, or any import problem
     _tla_c6 = None
+try:
+    from . import gqa_tla_c6_pipe as _tla_c6_pipe
+except Exception:
+    _tla_c6_pipe = None
+try:
+    from . import gqa_tla_c8_pipe as _tla_c8_pipe
+except Exception:
+    _tla_c8_pipe = None
 try:
     from . import gqa_tla_c8 as _tla_c8
 except Exception:
@@ -409,6 +515,10 @@ try:
     from . import gqa_tla_c4 as _tla_c4
 except Exception:
     _tla_c4 = None
+try:
+    from . import gqa_tla_c4_pipe as _tla_c4_pipe
+except Exception:
+    _tla_c4_pipe = None
 try:
     from . import gqa_tla_c10 as _tla_c10
 except Exception:
@@ -428,5 +538,10 @@ except Exception:
 # so it is off by default: shipping it would cost ~0.2 on that case.
 _ENABLE_C9 = False  # c9 的 TLA 实测 24.64 vs al 24.51（+0.5%）⇒ 关闭
 _ENABLE_C10 = False  # c10 的 TLA 实测 41.03 vs al 41.16（−0.3%，打平）⇒ 关闭
-_ENABLE_C4 = True   # 临时开启：c4 的 TLA（3 flag/m-block）上板判决
+_ENABLE_C4_PIPE = True  # tla.pipeline 版 c4：板上 57.6 us vs al 68.4 us（快 1.19x）
+# c1/c20 28-core causal-pruned tla.pipeline: c20 7.14 vs al 8.00 us (1.12x),
+# c1 7.11 vs al 8.84 us (1.24x). GQA_TLA_C20_PIPE_OFF=1 disables it for A/B.
+_ENABLE_C20_PIPE = True
+_ENABLE_C4 = True   # 手写 flag 版 c4：仅在没有 tla.pipeline 的旧 wheel 上才会被用到
+_ENABLE_C8_PIPE = True  # 4-quarter causal-pruned 28-core tla.pipeline c8
 _ENABLE_C8 = False  # DMA 合并后 nd2nz 66→18，但板上 44.15 vs al 43.96（+0.4%）仍输，关闭

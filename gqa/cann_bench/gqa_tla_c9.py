@@ -22,7 +22,10 @@ try:
     import triton.language as tl
     import triton.language.extra.tla as tla
 
-    _AVAILABLE = hasattr(tla.cube, "mmad")
+    # Handwritten intra-core tla.sync flags deadlock on builds that auto-disable
+    # the compiler's own intra-core injection; see cann_bench/_tla_env.py.
+    from ._tla_env import HANDWRITTEN_INTRA_SYNC_OK
+    _AVAILABLE = hasattr(tla.cube, "mmad") and HANDWRITTEN_INTRA_SYNC_OK
 except Exception:  # pragma: no cover
     _AVAILABLE = False
 
@@ -200,10 +203,10 @@ def gqa_c9(
                     for row in tl.range(VM_):
                         # c4 has D=128, so exactly ONE 128-column pack per row
                         for col in tl.static_range(DD // 128):
-                            bf_lo = tla.simd.vtruncf(tla.simd.vlds(pv_out[row, col * 128]),
-                                                    tl.bfloat16)
-                            bf_hi = tla.simd.vtruncf(tla.simd.vlds(pv_out[row, col * 128 + 64]),
-                                                    tl.bfloat16)
+                            bf_lo = tla.simd.vcvt(tla.simd.vlds(pv_out[row, col * 128]),
+                                                  tl.bfloat16, round=tla.simd.ROUND.A)
+                            bf_hi = tla.simd.vcvt(tla.simd.vlds(pv_out[row, col * 128 + 64]),
+                                                  tl.bfloat16, round=tla.simd.ROUND.A)
                             pk, unused = tla.simd.vdintlv(bf_lo, bf_hi)
                             tla.simd.vsts(outb[row, col * 128], pk, dist='NORM_B16')
                 tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 5)
@@ -233,8 +236,8 @@ def gqa_c9(
                 sub = tla.sub_block_id()
                 tla.sync.block_wait_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.S, FLAG_SCORE)
                 with tla.scope.simd():
-                    scale = tla.simd.vsplat(SCALE_, tl.float32)
-                    one = tla.simd.vsplat(1.0, tl.float32)
+                    scale = tla.simd.vdup(SCALE_, tl.float32)
+                    one = tla.simd.vdup(1.0, tl.float32)
                     for row in tl.range(VM_):
                         # non-causal: every column is valid, no mask at all
                         x0 = tla.simd.vmul(tla.simd.vlds(sc_t[row, 0]), scale)
@@ -245,18 +248,18 @@ def gqa_c9(
                         p1 = tla.simd.vexp(x1)
                         p2 = tla.simd.vexp(x2)
                         p3 = tla.simd.vexp(x3)
-                        total = tla.simd.vbroadcast(
-                            tla.simd.vreduce_sum(tla.simd.vadd(tla.simd.vadd(p0, p1),
-                                                               tla.simd.vadd(p2, p3))))
+                        total = tla.simd.vdupv(
+                            tla.simd.vcadd(tla.simd.vadd(tla.simd.vadd(p0, p1),
+                                                         tla.simd.vadd(p2, p3))))
                         inv = tla.simd.vdiv(one, total)
                         p0 = tla.simd.vmul(p0, inv)
                         p1 = tla.simd.vmul(p1, inv)
                         p2 = tla.simd.vmul(p2, inv)
                         p3 = tla.simd.vmul(p3, inv)
-                        pk01, unused0 = tla.simd.vdintlv(tla.simd.vtruncf(p0, tl.bfloat16),
-                                                         tla.simd.vtruncf(p1, tl.bfloat16))
-                        pk23, unused1 = tla.simd.vdintlv(tla.simd.vtruncf(p2, tl.bfloat16),
-                                                         tla.simd.vtruncf(p3, tl.bfloat16))
+                        pk01, unused0 = tla.simd.vdintlv(tla.simd.vcvt(p0, tl.bfloat16, round=tla.simd.ROUND.A),
+                                                         tla.simd.vcvt(p1, tl.bfloat16, round=tla.simd.ROUND.A))
+                        pk23, unused1 = tla.simd.vdintlv(tla.simd.vcvt(p2, tl.bfloat16, round=tla.simd.ROUND.A),
+                                                         tla.simd.vcvt(p3, tl.bfloat16, round=tla.simd.ROUND.A))
                         tla.simd.vsstb(pk01, prob[0, row * 16], PSTRIDE)
                         tla.simd.vsstb(pk23, prob[8, row * 16], PSTRIDE)
                 tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 4)
@@ -278,8 +281,8 @@ def gqa_c9(
         with tla.scope.simd():
             for row in tl.range(VM_):
                 for col in tl.static_range(DD // 128):
-                    bf_lo = tla.simd.vtruncf(tla.simd.vlds(pv_last[row, col * 128]), tl.bfloat16)
-                    bf_hi = tla.simd.vtruncf(tla.simd.vlds(pv_last[row, col * 128 + 64]), tl.bfloat16)
+                    bf_lo = tla.simd.vcvt(tla.simd.vlds(pv_last[row, col * 128]), tl.bfloat16, round=tla.simd.ROUND.A)
+                    bf_hi = tla.simd.vcvt(tla.simd.vlds(pv_last[row, col * 128 + 64]), tl.bfloat16, round=tla.simd.ROUND.A)
                     pk, unused = tla.simd.vdintlv(bf_lo, bf_hi)
                     tla.simd.vsts(outb[row, col * 128], pk, dist='NORM_B16')
         tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 5)

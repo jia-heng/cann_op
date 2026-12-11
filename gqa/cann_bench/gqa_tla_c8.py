@@ -198,9 +198,9 @@ def gqa_c8(
             sub = tla.sub_block_id()
             tla.sync.block_wait_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.S, FLAG_SCORE)
             with tla.scope.simd():
-                scale = tla.simd.vsplat(SCALE_, tl.float32)
-                one = tla.simd.vsplat(1.0, tl.float32)
-                neg = tla.simd.vfull(float("-inf"), tl.float32, 64)
+                scale = tla.simd.vdup(SCALE_, tl.float32)
+                one = tla.simd.vdup(1.0, tl.float32)
+                neg = tla.simd.vdup(float("-inf"), tl.float32)
                 lane = tla.simd.vci(0)
                 for row in tl.range(VM_):
                     # head-major rows: s_local = row % 16 (sub*VM_ is a multiple of 16)
@@ -237,9 +237,9 @@ def gqa_c8(
                     p5 = tla.simd.vexp(x5)
                     p6 = tla.simd.vexp(x6)
                     p7 = tla.simd.vexp(x7)
-                    total = tla.simd.vbroadcast(tla.simd.vreduce_sum(
+                    total = tla.simd.vdupv(tla.simd.vcadd(
                         tla.simd.vadd(tla.simd.vadd(tla.simd.vadd(p0, p1), tla.simd.vadd(p2, p3)),
-                                      tla.simd.vadd(tla.simd.vadd(p4, p5), tla.simd.vadd(p6, p7)))))
+                        tla.simd.vadd(tla.simd.vadd(p4, p5), tla.simd.vadd(p6, p7)))))
                     inv = tla.simd.vdiv(one, total)
                     p0 = tla.simd.vmul(p0, inv)
                     p1 = tla.simd.vmul(p1, inv)
@@ -249,14 +249,14 @@ def gqa_c8(
                     p5 = tla.simd.vmul(p5, inv)
                     p6 = tla.simd.vmul(p6, inv)
                     p7 = tla.simd.vmul(p7, inv)
-                    pk01, unused0 = tla.simd.vdintlv(tla.simd.vtruncf(p0, tl.float16),
-                                                     tla.simd.vtruncf(p1, tl.float16))
-                    pk23, unused1 = tla.simd.vdintlv(tla.simd.vtruncf(p2, tl.float16),
-                                                     tla.simd.vtruncf(p3, tl.float16))
-                    pk45, unused2 = tla.simd.vdintlv(tla.simd.vtruncf(p4, tl.float16),
-                                                     tla.simd.vtruncf(p5, tl.float16))
-                    pk67, unused3 = tla.simd.vdintlv(tla.simd.vtruncf(p6, tl.float16),
-                                                     tla.simd.vtruncf(p7, tl.float16))
+                    pk01, unused0 = tla.simd.vdintlv(tla.simd.vcvt(p0, tl.float16, round=tla.simd.ROUND.A),
+                                                     tla.simd.vcvt(p1, tl.float16, round=tla.simd.ROUND.A))
+                    pk23, unused1 = tla.simd.vdintlv(tla.simd.vcvt(p2, tl.float16, round=tla.simd.ROUND.A),
+                                                     tla.simd.vcvt(p3, tl.float16, round=tla.simd.ROUND.A))
+                    pk45, unused2 = tla.simd.vdintlv(tla.simd.vcvt(p4, tl.float16, round=tla.simd.ROUND.A),
+                                                     tla.simd.vcvt(p5, tl.float16, round=tla.simd.ROUND.A))
+                    pk67, unused3 = tla.simd.vdintlv(tla.simd.vcvt(p6, tl.float16, round=tla.simd.ROUND.A),
+                                                     tla.simd.vcvt(p7, tl.float16, round=tla.simd.ROUND.A))
                     tla.simd.vsstb(pk01, prob[0, row * 16], PSTRIDE)  # kv   0..127
                     tla.simd.vsstb(pk23, prob[8, row * 16], PSTRIDE)  # kv 128..255
                     tla.simd.vsstb(pk45, prob[16, row * 16], PSTRIDE)  # kv 256..383
@@ -286,8 +286,8 @@ def gqa_c8(
             with tla.scope.simd():
                 for row in tl.range(VM_):
                     for col in tl.static_range(DD // 128):
-                        bf_lo = tla.simd.vtruncf(tla.simd.vlds(pvub[row, col * 128]), tl.float16)
-                        bf_hi = tla.simd.vtruncf(tla.simd.vlds(pvub[row, col * 128 + 64]), tl.float16)
+                        bf_lo = tla.simd.vcvt(tla.simd.vlds(pvub[row, col * 128]), tl.float16, round=tla.simd.ROUND.A)
+                        bf_hi = tla.simd.vcvt(tla.simd.vlds(pvub[row, col * 128 + 64]), tl.float16, round=tla.simd.ROUND.A)
                         pk, unused = tla.simd.vdintlv(bf_lo, bf_hi)
                         tla.simd.vsts(outb[row, col * 128], pk, dist='NORM_B16')
             tla.sync.set_flag(tla.sync.PIPE.V, tla.sync.PIPE.MTE3, 5)
@@ -646,7 +646,10 @@ if __name__ == "__main__":
 _TLA_OK = True
 try:
     from triton.language.extra import tla as _tla_chk  # noqa: F401
-    _tla_has_mmad = hasattr(_tla_chk.cube, "mmad")
+    # Handwritten intra-core tla.sync flags deadlock on builds that auto-disable
+    # the compiler's own intra-core injection; see cann_bench/_tla_env.py.
+    from ._tla_env import HANDWRITTEN_INTRA_SYNC_OK
+    _tla_has_mmad = hasattr(_tla_chk.cube, "mmad") and HANDWRITTEN_INTRA_SYNC_OK
 except Exception:
     _tla_has_mmad = False
 
